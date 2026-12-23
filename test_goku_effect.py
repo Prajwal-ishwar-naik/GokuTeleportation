@@ -95,6 +95,74 @@ class GokuPoseTests(unittest.TestCase):
         self.assertTrue(detector.recognize_pose(image, 1000))
         detector.close()
 
+    def test_distant_small_face_and_hand_are_accepted(self):
+        # Simulate standing far from the camera: 20x24 face and ~8px palm in 960x540.
+        scale = 0.2
+        base = gesture_hand()
+        small_hand = [
+            SimpleNamespace(
+                x=(460 + (p.x * 320 - 100) * scale) / 960,
+                y=(60 + (p.y * 240 - 40) * scale) / 540,
+            )
+            for p in base
+        ]
+        self.assertTrue(fingers_on_forehead([small_hand], [(460, 60, 20, 24)], 960, 540))
+
+    def test_fallback_face_and_hand_crops_sustain_hold_at_long_range(self):
+        # Full-frame detectors miss the distant person; zoomed crops recover both
+        # consecutively within the 100ms check cadence so the hold completes.
+        face_detector = SimpleNamespace(
+            detect_for_video=lambda image, timestamp: SimpleNamespace(detections=[]),
+            close=lambda: None,
+        )
+        hand_detector = SimpleNamespace(
+            detect_for_video=lambda image, timestamp: SimpleNamespace(hand_landmarks=[]),
+            close=lambda: None,
+        )
+        # First crop in _detect_distant_faces is (240, 0, 720, 297) on a 960x540 image.
+        crop_face = SimpleNamespace(bounding_box=SimpleNamespace(
+            origin_x=220, origin_y=50, width=30, height=36,
+        ))
+        fallback_face_closed = []
+        fallback_face = SimpleNamespace(
+            detect=lambda img: SimpleNamespace(detections=[crop_face]),
+            close=lambda: fallback_face_closed.append(True),
+        )
+        # Mapped face in full frame: x=460, y=50, w=30, h=36.
+        # Hand crop: left=460-22=438, top=50-20=30, right=460+52=512, bottom=50+65=115 (74x85).
+        # Put index/middle tips at full-frame (472, 60) and (475, 60) -> inside forehead.
+        pts = np.zeros((21, 2), np.float32)
+        pts[0] = (478, 92)
+        pts[5:9] = ((473, 80), (473, 73), (472, 66), (472, 60))
+        pts[9:13] = ((477, 80), (476, 73), (475, 66), (475, 60))
+        pts[13:17] = ((481, 81), (481, 77), (482, 78), (482, 81))
+        pts[17:21] = ((485, 81), (485, 78), (486, 79), (486, 82))
+        crop_hand = [
+            SimpleNamespace(x=(px - 438) / 74, y=(py - 30) / 85)
+            for px, py in pts
+        ]
+        fallback_hand = SimpleNamespace(
+            detect=lambda img: SimpleNamespace(hand_landmarks=[crop_hand]),
+            close=lambda: None,
+        )
+        image = mp.Image(
+            image_format=mp.ImageFormat.SRGB,
+            data=np.zeros((540, 960, 3), np.uint8),
+        )
+        detector = GokuPoseRecognizer(hand_detector, face_detector, fallback_hand, fallback_face)
+        gate = GokuGestureGate(hold_seconds=0.5)
+        triggered = False
+        for step in range(7):
+            ts_ms = 1000 + step * 100
+            pose = detector.recognize_pose(image, ts_ms)
+            self.assertTrue(pose, f"Expected pose=True at step {step}")
+            if gate.update(pose, ts_ms / 1000.0):
+                triggered = True
+                break
+        self.assertTrue(triggered)
+        detector.close()
+        self.assertEqual(fallback_face_closed, [True])
+
 
 class GokuTimingTests(unittest.TestCase):
     def test_positive_decimal_hold_times_and_reset(self):

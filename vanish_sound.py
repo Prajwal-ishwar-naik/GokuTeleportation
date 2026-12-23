@@ -38,7 +38,7 @@ class VanishSound:
         except Exception as error:
             if self.owns_mixer:
                 mixer.quit()
-            raise RuntimeError(f"Impossibile aprire l'audio di sparizione: {error}") from error
+            raise RuntimeError(f"Unable to open vanish audio: {error}") from error
 
     def play(self) -> None:
         if self.ffplay is not None:
@@ -53,11 +53,11 @@ class VanishSound:
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except OSError as error:
-                raise RuntimeError(f"Impossibile avviare l'audio di sparizione: {error}") from error
+                raise RuntimeError(f"Unable to play vanish audio: {error}") from error
             return
         self.sound.stop()
         if self.sound.play() is None:
-            raise RuntimeError("Impossibile avviare l'audio di sparizione: nessun canale libero.")
+            raise RuntimeError("Unable to play vanish audio: no free channel.")
 
     def stop(self) -> None:
         if self.ffplay is not None:

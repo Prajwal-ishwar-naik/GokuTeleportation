@@ -14,7 +14,7 @@ import numpy as np
 HOLD_SECONDS = 1.0
 TELEPORT_SECONDS = 0.25
 SNAP_SECONDS = 0.045
-TRACKING_GRACE_SECONDS = 0.25
+TRACKING_GRACE_SECONDS = 0.40
 
 
 def _finger_straight(points: np.ndarray, joints: tuple[int, int, int, int]) -> bool:
@@ -35,30 +35,30 @@ def fingers_on_forehead(hands, faces, width: int, height: int) -> bool:
             continue
         palm = max(np.linalg.norm(points[5] - points[17]),
                    np.linalg.norm(points[0] - points[9]))
-        if palm < 10:
+        if palm < 5:
             continue
         if not (_finger_straight(points, (5, 6, 7, 8))
                 and _finger_straight(points, (9, 10, 11, 12))):
             continue
         if _finger_straight(points, (13, 14, 15, 16)) or _finger_straight(points, (17, 18, 19, 20)):
             continue
-        if np.linalg.norm(points[8] - points[12]) > palm * 0.52:
+        if np.linalg.norm(points[8] - points[12]) > palm * 0.65:
             continue
         index_direction = points[8] - points[5]
         middle_direction = points[12] - points[9]
         alignment = np.dot(index_direction, middle_direction) / max(
             np.linalg.norm(index_direction) * np.linalg.norm(middle_direction), 1e-6,
         )
-        if alignment < 0.75:
+        if alignment < 0.68:
             continue
         for x, y, face_width, face_height in faces:
-            if face_width < 30 or face_height < 30:
+            if face_width < 14 or face_height < 14:
                 continue
             # BlazeFace's box encloses the upper face; allow a little room at
             # the hairline and temples for either hand and camera mirroring.
             forehead = (
-                x - 0.18 * face_width, x + 1.18 * face_width,
-                y - 0.16 * face_height, y + 0.46 * face_height,
+                x - 0.22 * face_width, x + 1.22 * face_width,
+                y - 0.24 * face_height, y + 0.48 * face_height,
             )
             tips = points[[8, 12]]
             if (np.all((tips[:, 0] >= forehead[0]) & (tips[:, 0] <= forehead[1]))
@@ -113,19 +113,75 @@ class GokuGestureGate:
 
 
 class GokuPoseRecognizer:
-    def __init__(self, hand_detector, face_detector, fallback_hand_detector=None):
+    def __init__(
+        self,
+        hand_detector,
+        face_detector,
+        fallback_hand_detector=None,
+        fallback_face_detector=None,
+    ):
         self.hand_detector = hand_detector
         self.face_detector = face_detector
         self.fallback_hand_detector = fallback_hand_detector
+        self.fallback_face_detector = fallback_face_detector
         self.last_hand_count = 0
         self.last_face_count = 0
         self._faces = []
         self._face_seen_ms = -1000
         self._next_retry_ms = 0
+        self._next_face_retry_ms = 0
+        self._preferred_face_crop: int | None = None
+        self._face_crop_cursor = 0
+
+    def _detect_distant_faces(self, image, timestamp_ms: int) -> list[tuple[int, int, int, int]]:
+        if (
+            self.fallback_face_detector is None
+            or timestamp_ms < self._next_face_retry_ms
+            or not hasattr(image, "numpy_view")
+        ):
+            return []
+        rgb = image.numpy_view()
+        height, width = rgb.shape[:2]
+        # Overlapping zoomed crops make distant faces 2-3x larger for BlazeFace.
+        regions = (
+            (int(width * 0.25), 0, int(width * 0.75), int(height * 0.55)),
+            (int(width * 0.30), int(height * 0.05), int(width * 0.70), int(height * 0.45)),
+            (0, 0, int(width * 0.55), int(height * 0.60)),
+            (int(width * 0.45), 0, width, int(height * 0.60)),
+            (int(width * 0.20), int(height * 0.20), int(width * 0.80), int(height * 0.80)),
+        )
+        indices: list[int] = []
+        if self._preferred_face_crop is not None and 0 <= self._preferred_face_crop < len(regions):
+            indices.append(self._preferred_face_crop)
+        while len(indices) < 2:
+            idx = self._face_crop_cursor % len(regions)
+            self._face_crop_cursor += 1
+            if idx not in indices:
+                indices.append(idx)
+
+        for idx in indices:
+            left, top, right, bottom = regions[idx]
+            if right - left < 32 or bottom - top < 32:
+                continue
+            crop = mp.Image(
+                image_format=mp.ImageFormat.SRGB,
+                data=np.ascontiguousarray(rgb[top:bottom, left:right]),
+            )
+            found = self.fallback_face_detector.detect(crop).detections
+            if found:
+                self._preferred_face_crop = idx
+                self._next_face_retry_ms = timestamp_ms + 80
+                return [
+                    (left + box.origin_x, top + box.origin_y, box.width, box.height)
+                    for detection in found
+                    for box in (detection.bounding_box,)
+                ]
+        self._preferred_face_crop = None
+        self._next_face_retry_ms = timestamp_ms + 100
+        return []
 
     def recognize_pose(self, image, timestamp_ms: int) -> bool:
         detected = self.face_detector.detect_for_video(image, timestamp_ms).detections
-        self.last_face_count = len(detected)
         if detected:
             self._faces = [
                 (box.origin_x, box.origin_y, box.width, box.height)
@@ -133,8 +189,17 @@ class GokuPoseRecognizer:
                 for box in (detection.bounding_box,)
             ]
             self._face_seen_ms = timestamp_ms
-        elif timestamp_ms - self._face_seen_ms > 250:
-            self._faces = []
+            self.last_face_count = len(detected)
+        else:
+            distant = self._detect_distant_faces(image, timestamp_ms)
+            if distant:
+                self._faces = distant
+                self._face_seen_ms = timestamp_ms
+                self.last_face_count = len(distant)
+            else:
+                self.last_face_count = 0
+                if timestamp_ms - self._face_seen_ms > 400:
+                    self._faces = []
         if not self._faces:
             self.last_hand_count = 0
             return False
@@ -144,13 +209,13 @@ class GokuPoseRecognizer:
             return True
         if self.fallback_hand_detector is None or timestamp_ms < self._next_retry_ms:
             return False
-        self._next_retry_ms = timestamp_ms + 300
         x, y, width, height = max(self._faces, key=lambda face: face[2] * face[3])
-        left = max(0, round(x - width * 0.55))
-        top = max(0, round(y - height * 0.40))
-        right = min(image.width, round(x + width * 1.55))
-        bottom = min(image.height, round(y + height * 1.60))
+        left = max(0, round(x - width * 0.75))
+        top = max(0, round(y - height * 0.55))
+        right = min(image.width, round(x + width * 1.75))
+        bottom = min(image.height, round(y + height * 1.80))
         if right - left < 32 or bottom - top < 32:
+            self._next_retry_ms = timestamp_ms + 100
             return False
         crop = mp.Image(
             image_format=mp.ImageFormat.SRGB,
@@ -165,7 +230,9 @@ class GokuPoseRecognizer:
             ) for point in hand]
             for hand in recovered
         ]
-        return fingers_on_forehead(mapped, self._faces, image.width, image.height)
+        matched = fingers_on_forehead(mapped, self._faces, image.width, image.height)
+        self._next_retry_ms = timestamp_ms + (80 if matched else 100)
+        return matched
 
     def close(self) -> None:
         try:
@@ -175,7 +242,11 @@ class GokuPoseRecognizer:
                 if self.fallback_hand_detector is not None:
                     self.fallback_hand_detector.close()
             finally:
-                self.face_detector.close()
+                try:
+                    if self.fallback_face_detector is not None:
+                        self.fallback_face_detector.close()
+                finally:
+                    self.face_detector.close()
 
 
 class GokuTeleport:
